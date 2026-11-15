@@ -1,0 +1,35 @@
+name: 同步公司研究库
+
+on:
+  schedule:
+    - cron: '17 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-company-research
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: 增量生成新增公司数据
+        run: python3 scripts/build_data.py --sync-research
+      - name: 提交并推送变更
+        run: |
+          git add data
+          if git diff --cached --quiet; then
+            echo "公司研究库名单无变化"
+            exit 0
+          fi
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -m "chore: 同步公司研究库新增标的"
+          git push origin main

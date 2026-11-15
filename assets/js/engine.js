@@ -33,6 +33,25 @@ SB.engine = (function () {
     return d;
   }
 
+  function researchCodes() {
+    return M.meta().stocks.filter(function (s) {
+      return s.research && !!M.stock(s.code);
+    }).map(function (s) { return s.code; });
+  }
+
+  /* 每个公司库标的只自动补一次；之后尊重用户在复盘里的手动移除 */
+  function syncResearch() {
+    if (!Array.isArray(S.researchSynced)) S.researchSynced = [];
+    var synced = {};
+    S.researchSynced.forEach(function (c) { synced[c] = true; });
+    researchCodes().forEach(function (code) {
+      if (synced[code]) return;
+      if (S.watch.indexOf(code) < 0) S.watch.push(code);
+      S.researchSynced.push(code);
+      synced[code] = true;
+    });
+  }
+
   function create(opts) {
     var startIdx = snapForward(opts.startDate || '2016-11-09');
     var start = cal()[startIdx];
@@ -49,7 +68,8 @@ SB.engine = (function () {
       trades: [],
       divs: [],
       equity: [{ d: start, v: Math.round((opts.capital || 2000000) / 10000) * 10000 }],
-      drip: true
+      drip: true,
+      researchSynced: researchCodes()
     };
     save();
     return S;
@@ -71,6 +91,7 @@ SB.engine = (function () {
     if (!S.divs) S.divs = [];
     S.watch = (S.watch || []).filter(function (c) { return !!M.stock(c); });
     if (!S.watch.length) S.watch = defaults();
+    syncResearch();
     if (!S.initialWatch || !S.initialWatch.length) S.initialWatch = S.watch.slice();
     return S;
   }

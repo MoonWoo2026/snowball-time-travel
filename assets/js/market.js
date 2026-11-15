@@ -6,6 +6,44 @@ SB.market = (function () {
   var fxCache = {};
   var idxBars = [];
   var spxBars = [];
+  var RESEARCH_API = 'https://value-invest-agtn.onrender.com/api/company_research';
+
+  /* 公司研究库代码 → 时光雪球代码；BRK.A/BRK.B 采用流动性更好的 B 股 */
+  function researchCode(item) {
+    var key = String(item.key || item._key || '').toLowerCase();
+    var raw = String(item.code || '').toUpperCase();
+    var market = String(item.market || '').toLowerCase();
+    var m;
+    if (key === 'us_brk') return 'BRK.B';
+    if (/^(sh|sz)_/.test(key) || market === 'a' || market === 'a股') {
+      m = raw.match(/(\d{6})/) || key.match(/(\d{6})/);
+      return m ? m[1] : '';
+    }
+    if (key.indexOf('hk_') === 0 || market === 'hk') {
+      m = raw.match(/(\d{1,5})/) || key.match(/(\d{1,5})/);
+      return m ? ('00000' + m[1]).slice(-5) : '';
+    }
+    if (key.indexOf('us_') === 0 || market === 'us') {
+      if (raw && raw.indexOf('/') < 0 && /^[A-Z][A-Z0-9.-]*$/.test(raw)) return raw;
+      return key.replace(/^us_/, '').toUpperCase();
+    }
+    return '';
+  }
+
+  /* 远程名单只负责增量标记；接口不可用时不影响本地行情与复盘 */
+  function syncResearch() {
+    return getJSON(RESEARCH_API, 1).then(function (payload) {
+      var found = {};
+      ((payload && payload.items) || []).forEach(function (item) {
+        var code = researchCode(item);
+        if (code) found[code] = true;
+      });
+      meta.stocks.forEach(function (s) {
+        if (found[s.code]) { s.default = true; s.research = true; }
+      });
+      return true;
+    }).catch(function () { return false; });
+  }
 
   /* 单文件拉取：失败自动重试，兼容移动端偶发断流；非 2xx 直接报错 */
   function getJSON(url, tries) {
@@ -58,7 +96,7 @@ SB.market = (function () {
     return getJSON('data/meta.json', 2).then(function (m) {
       meta = m;
       var codes = m.stocks.map(function (s) { return s.code; });
-      return Promise.all([loadAll(codes), loadIndex()]).then(function (r) { return r[0]; });
+      return Promise.all([loadAll(codes), loadIndex(), syncResearch()]).then(function (r) { return r[0]; });
     }).then(function (arr) {
       arr.forEach(function (st) { if (st && st.code) { prepare(st); stocks[st.code] = st; } });
       buildFx();

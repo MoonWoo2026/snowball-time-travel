@@ -5,9 +5,11 @@
 用法:
     python3 scripts/build_data.py            # 使用本地缓存
     python3 scripts/build_data.py --refresh  # 强制重新抓取
+    python3 scripts/build_data.py --sync-research  # 仅增量同步公司库新增标的
 
 数据来源:
     东方财富 日线 / 分红送转 / 港股 F10
+    Yahoo Finance 美股及东方财富日线故障时的备用行情
     Frankfurter 历史汇率
 """
 import json
@@ -17,7 +19,7 @@ import sys
 import time
 import urllib.parse
 import urllib.request
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -27,6 +29,7 @@ UA = ('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 '
       '(KHTML, like Gecko) Chrome/124.0 Safari/537.36')
 END = date(2026, 11, 6)
 BEG = date(2010, 1, 1)
+RESEARCH_API = 'https://value-invest-agtn.onrender.com/api/company_research'
 
 STOCKS = [
     # 默认自选（顺序即默认顺序）
@@ -59,7 +62,7 @@ CACHE.mkdir(parents=True, exist_ok=True)
 DATA.mkdir(parents=True, exist_ok=True)
 
 
-def fetch(url, key, as_text=False):
+def fetch(url, key, as_text=False, user_agent=UA):
     """带磁盘缓存的 GET。"""
     path = CACHE / (key + ('.txt' if as_text else '.json'))
     if path.exists() and not REFRESH:
@@ -68,7 +71,7 @@ def fetch(url, key, as_text=False):
         last = None
         for attempt in range(4):
             try:
-                req = urllib.request.Request(url, headers={'User-Agent': UA})
+                req = urllib.request.Request(url, headers={'User-Agent': user_agent})
                 with urllib.request.urlopen(req, timeout=30) as resp:
                     raw = resp.read().decode('utf-8', 'ignore')
                 path.write_text(raw, encoding='utf-8')
@@ -80,6 +83,29 @@ def fetch(url, key, as_text=False):
         else:
             raise RuntimeError('抓取失败 %s: %s' % (key, last))
     return raw if as_text else json.loads(raw)
+
+
+def research_items():
+    """每次优先读取线上公司库；仅网络失败时回退到最后一次成功快照。"""
+    path = CACHE / 'company_research_live.json'
+    raw = None
+    last = None
+    for attempt in range(3):
+        try:
+            req = urllib.request.Request(RESEARCH_API, headers={'User-Agent': UA})
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                raw = resp.read().decode('utf-8', 'ignore')
+            path.write_text(raw, encoding='utf-8')
+            break
+        except Exception as exc:  # noqa: BLE001
+            last = exc
+            time.sleep(1.2 * (attempt + 1))
+    if raw is None:
+        if not path.exists():
+            raise RuntimeError('公司研究库名单抓取失败: %s' % last)
+        print('公司研究库暂时不可用，使用最后成功快照: %s' % last)
+        raw = path.read_text(encoding='utf-8')
+    return (json.loads(raw).get('items') or [])
 
 
 def em_data(report, flt, sort='', size=300):
@@ -110,12 +136,12 @@ def next_weekday(d):
     return d
 
 
-def klines(secid, code):
+def klines(secid, code, cache_key=None):
     url = ('https://push2his.eastmoney.com/api/qt/stock/kline/get?'
            'secid=%s&fields1=f1,f2,f3,f4,f5,f6'
            '&fields2=f51,f52,f53,f54,f55,f56&klt=101&fqt=0&beg=%s&end=%s'
            % (secid, BEG.strftime('%Y%m%d'), END.strftime('%Y%m%d')))
-    raw = fetch(url, 'k_%s' % code)
+    raw = fetch(url, 'k_%s' % (cache_key or code))
     rows = (raw.get('data') or {}).get('klines') or []
     out = []
     for row in rows:
@@ -126,6 +152,84 @@ def klines(secid, code):
             continue
     out.sort(key=lambda x: x[0])
     return out
+
+
+def yahoo_symbol(cfg):
+    code = cfg['code']
+    if cfg['market'] == 'US':
+        return code.replace('.', '-')
+    if cfg['market'] == 'A':
+        return code + ('.SS' if cfg['secid'].startswith('1.') else '.SZ')
+    return code.lstrip('0').zfill(4) + '.HK'
+
+
+def yahoo_history(cfg):
+    """Yahoo 未复权 OHLC 与公司行动，作为新增美股及日线故障的备用。"""
+    symbol = yahoo_symbol(cfg)
+    p1 = int(datetime.combine(BEG, datetime.min.time(), tzinfo=timezone.utc).timestamp())
+    p2 = int(datetime.combine(END + timedelta(days=1), datetime.min.time(), tzinfo=timezone.utc).timestamp())
+    url = ('https://query2.finance.yahoo.com/v8/finance/chart/%s?'
+           'period1=%d&period2=%d&interval=1d&events=div%%2Csplits&includeAdjustedClose=true'
+           % (urllib.parse.quote(symbol, safe=''), p1, p2))
+    raw = fetch(url, 'yahoo_%s' % cfg['code'], user_agent='Mozilla/5.0')
+    results = (raw.get('chart') or {}).get('result') or []
+    if not results:
+        raise RuntimeError('%s Yahoo 无行情: %s' % (symbol, (raw.get('chart') or {}).get('error')))
+    result = results[0]
+    timestamps = result.get('timestamp') or []
+    quotes = ((result.get('indicators') or {}).get('quote') or [{}])[0]
+    bars = []
+    for i, ts in enumerate(timestamps):
+        try:
+            o = quotes['open'][i]
+            h = quotes['high'][i]
+            lo = quotes['low'][i]
+            c = quotes['close'][i]
+            if any(v is None for v in (o, h, lo, c)):
+                continue
+            d = datetime.fromtimestamp(ts, timezone.utc).date().isoformat()
+            volume = (quotes.get('volume') or [0] * len(timestamps))[i] or 0
+            bars.append([d, float(o), float(h), float(lo), float(c), volume])
+        except (KeyError, IndexError, TypeError, ValueError):
+            continue
+
+    events = []
+    raw_events = result.get('events') or {}
+    for ts, ev in (raw_events.get('dividends') or {}).items():
+        amount = ev.get('amount')
+        if amount is not None:
+            d = datetime.fromtimestamp(int(ev.get('date') or ts), timezone.utc).date().isoformat()
+            events.append({'date': d, 'dps': float(amount), 'cur': 'USD'})
+    for ts, ev in (raw_events.get('splits') or {}).items():
+        numerator = ev.get('numerator')
+        denominator = ev.get('denominator')
+        if not numerator or not denominator:
+            m = re.match(r'\s*([0-9.]+)\s*:\s*([0-9.]+)', ev.get('splitRatio') or '')
+            if not m:
+                continue
+            numerator, denominator = m.group(1), m.group(2)
+        d = datetime.fromtimestamp(int(ev.get('date') or ts), timezone.utc).date().isoformat()
+        events.append({'date': d, 'dps': 0.0, 'cur': 'USD',
+                       'factor': float(numerator) / float(denominator)})
+    events.sort(key=lambda x: x['date'])
+    return bars, events
+
+
+def stock_history(cfg):
+    if cfg.get('prefer_yahoo'):
+        return yahoo_history(cfg)
+    secids = cfg.get('secids') or [cfg['secid']]
+    last = None
+    for secid in secids:
+        try:
+            cache_key = cfg['code'] + '_' + secid.split('.')[0] if len(secids) > 1 else None
+            bars = klines(secid, cfg['code'], cache_key)
+            if bars:
+                return bars, []
+        except Exception as exc:  # noqa: BLE001
+            last = exc
+    print('%s 东方财富日线不可用，改用 Yahoo: %s' % (cfg['code'], last or '无行情'))
+    return yahoo_history(cfg)
 
 
 def a_dividends(code):
@@ -309,7 +413,133 @@ def fill_days(rows):
     return out
 
 
+def research_config(item):
+    """把公司库摘要标准化为行情配置。"""
+    key = str(item.get('key') or item.get('_key') or '').lower()
+    name = str(item.get('name') or '').strip()
+    raw = str(item.get('code') or '').upper()
+    market = str(item.get('market') or '').lower()
+    if not name:
+        return None
+    if key == 'us_brk':
+        code = 'BRK.B'
+        return dict(code=code, name=name, market='US', sector='多元金融',
+                    secid='106.' + code, secids=['106.' + code, '105.' + code, '107.' + code],
+                    cur='USD', default=True, research=True, prefer_yahoo=True)
+    if key.startswith(('sh_', 'sz_')) or market in ('a', 'a股', 'cn'):
+        m = re.search(r'(\d{6})', raw) or re.search(r'(\d{6})', key)
+        if not m:
+            return None
+        code = m.group(1)
+        sh = key.startswith('sh_') or raw.endswith('.SH') or code.startswith(('5', '6', '9'))
+        sector = {'603288': '调味品'}.get(code, '未分类')
+        return dict(code=code, name=name, market='A', sector=sector,
+                    secid=('1.' if sh else '0.') + code,
+                    cur='CNY', default=True, research=True)
+    if key.startswith('hk_') or market in ('hk', '港股'):
+        m = re.search(r'(\d{1,5})', raw) or re.search(r'(\d{1,5})', key)
+        if not m:
+            return None
+        code = m.group(1).zfill(5)
+        return dict(code=code, name=name, market='HK', sector='未分类',
+                    secid='116.' + code, cur='HKD', default=True, research=True)
+    if key.startswith('us_') or market in ('us', '美股'):
+        code = raw if raw and '/' not in raw and re.match(r'^[A-Z][A-Z0-9.-]*$', raw) else key[3:].upper()
+        if not code:
+            return None
+        return dict(code=code, name=name, market='US', sector='未分类',
+                    secid='106.' + code, secids=['106.' + code, '105.' + code, '107.' + code],
+                    cur='USD', default=True, research=True, prefer_yahoo=True)
+    return None
+
+
+def sync_research_stocks(announce=True):
+    by_code = {cfg['code']: cfg for cfg in STOCKS}
+    for item in research_items():
+        cfg = research_config(item)
+        if not cfg:
+            print('跳过无法识别的公司库标的: %s' % (item.get('key') or item.get('name')))
+            continue
+        old = by_code.get(cfg['code'])
+        if old:
+            old['default'] = True
+            old['research'] = True
+        else:
+            STOCKS.append(cfg)
+            by_code[cfg['code']] = cfg
+            if announce:
+                print('公司库新增标的: %s %s' % (cfg['code'], cfg['name']))
+
+
+def build_stock(cfg):
+    code = cfg['code']
+    bars, yahoo_events = stock_history(cfg)
+    if not bars:
+        raise RuntimeError('%s 无行情' % code)
+    if cfg['market'] == 'A':
+        events = a_dividends(code)
+        reports = a_reports(code)
+    elif cfg['market'] == 'HK':
+        events = hk_corporate(code)
+        reports = hk_reports(code)
+    else:  # US：Yahoo 公司行动；暂无财报
+        events = yahoo_events
+        reports = []
+    payload = {
+        'code': code, 'name': cfg['name'], 'market': cfg['market'],
+        'sector': cfg['sector'], 'currency': cfg['cur'],
+        'bars': bars, 'events': events, 'reports': reports,
+    }
+    entry = {
+        'code': code, 'name': cfg['name'], 'market': cfg['market'],
+        'sector': cfg['sector'], 'currency': cfg['cur'], 'default': cfg['default'],
+        'research': bool(cfg.get('research')),
+        'listed': bars[0][0], 'bars': len(bars),
+        'events': len(events), 'reports': len(reports),
+    }
+    print('%-6s %-6s bars=%-5d events=%-3d reports=%d' % (code, cfg['name'], len(bars), len(events), len(reports)))
+    return payload, entry
+
+
+def sync_research_data():
+    """定时增量同步：只抓取新增公司，已有标的不删除、不重复下载。"""
+    path = DATA / 'meta.json'
+    if not path.exists():
+        main()
+        return
+    meta = json.loads(path.read_text(encoding='utf-8'))
+    before = json.dumps(meta, ensure_ascii=False, sort_keys=True)
+    sync_research_stocks(announce=False)
+    rows = {s['code']: s for s in meta['stocks']}
+    new_configs = []
+    for cfg in STOCKS:
+        if not cfg.get('research'):
+            continue
+        row = rows.get(cfg['code'])
+        if row is None:
+            new_configs.append(cfg)
+        else:
+            row['default'] = True
+            row['research'] = True
+    dates = set(meta.get('calendar') or [])
+    for cfg in new_configs:
+        payload, entry = build_stock(cfg)
+        (DATA / (cfg['code'] + '.json')).write_text(
+            json.dumps(payload, ensure_ascii=False, separators=(',', ':')), encoding='utf-8')
+        meta['stocks'].append(entry)
+        if cfg['market'] != 'US':
+            dates.update(b[0] for b in payload['bars'])
+    meta['calendar'] = sorted(dates)
+    if before == json.dumps(meta, ensure_ascii=False, sort_keys=True):
+        print('公司研究库名单无变化')
+        return
+    meta['generatedAt'] = datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ')
+    path.write_text(json.dumps(meta, ensure_ascii=False, separators=(',', ':')), encoding='utf-8')
+    print('公司研究库同步完成：新增 %d 个标的' % len(new_configs))
+
+
 def main():
+    sync_research_stocks()
     meta = {'generatedAt': datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ'),
             'endDate': END.isoformat(), 'stocks': [], 'calendar': []}
     all_dates = set()
@@ -319,37 +549,15 @@ def main():
     meta['fx'] = {'HKDCNY': fx_hkd, 'USDHKD': fx_usd}
 
     for cfg in STOCKS:
+        payload, entry = build_stock(cfg)
         code = cfg['code']
-        bars = klines(cfg['secid'], code)
-        if not bars:
-            raise RuntimeError('%s 无行情' % code)
-        if cfg['market'] == 'A':
-            events = a_dividends(code)
-            reports = a_reports(code)
-        elif cfg['market'] == 'HK':
-            events = hk_corporate(code)
-            reports = hk_reports(code)
-        else:  # US：ETF 无财报，暂不处理分红
-            events = []
-            reports = []
         if cfg['market'] != 'US':
-            for b in bars:
+            for b in payload['bars']:
                 all_dates.add(b[0])
-        payload = {
-            'code': code, 'name': cfg['name'], 'market': cfg['market'],
-            'sector': cfg['sector'], 'currency': cfg['cur'],
-            'bars': bars, 'events': events, 'reports': reports,
-        }
         (DATA / (code + '.json')).write_text(
             json.dumps(payload, ensure_ascii=False, separators=(',', ':')), encoding='utf-8')
-        meta['stocks'].append({
-            'code': code, 'name': cfg['name'], 'market': cfg['market'],
-            'sector': cfg['sector'], 'currency': cfg['cur'], 'default': cfg['default'],
-            'listed': bars[0][0], 'bars': len(bars),
-            'events': len(events), 'reports': len(reports),
-        })
-        counts.append((code, cfg['name'], len(bars), len(events), len(reports)))
-        print('%-6s %-6s bars=%-5d events=%-3d reports=%d' % (code, cfg['name'], len(bars), len(events), len(reports)))
+        meta['stocks'].append(entry)
+        counts.append(code)
 
     meta['calendar'] = sorted(all_dates)
 
@@ -370,4 +578,7 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    if '--sync-research' in sys.argv:
+        sync_research_data()
+    else:
+        main()

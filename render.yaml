@@ -4,6 +4,9 @@ services:
     runtime: static
     staticPublishPath: .
     headers:
+      - path: /data/meta.json
+        name: Cache-Control
+        value: no-cache
       - path: /data/*
         name: Cache-Control
         value: public, max-age=3600
