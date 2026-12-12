@@ -21,7 +21,7 @@
       S._presetStrats.slice(0, 4).forEach(function (ps, i) {
         try {
           var r = SB.strategy.run(ps.plan);
-          STRATS.push({ plan: ps.plan, result: r, equity: stratEquity(ps.plan, r), color: ps.color || CURVE_COLORS[i] });
+          STRATS.push({ plan: ps.plan, result: r, equity: r.equity, color: ps.color || CURVE_COLORS[i] });
         } catch (e) { /* 某条策略跑失败不阻塞 */ }
       });
     }
@@ -105,16 +105,26 @@
     return Math.max(1, Math.round((new Date(b) - new Date(a)) / 86400000));
   }
 
-  function stratEquity(plan, pre) {
-    // 把 strategy 的 equity 对齐到用户曲线的交易日列表
-    var r = pre || SB.strategy.run(plan);
-    var idx = {};
-    r.equity.forEach(function (p, i) { idx[p.d] = i; });
+  /* 统一 x 轴：用户账户与各策略 equity 日期的并集（排序去重）。
+     setup 直接跳 review 时用户账户只有建仓日 1 个点，若把策略曲线对齐到这 1 天，
+     所有线都会被压成单点而画不出；改用并集后策略完整曲线才能正常展示。 */
+  function buildCats() {
+    var set = Object.create(null);
+    (E.equity() || []).forEach(function (p) { set[p.d] = 1; });
+    STRATS.forEach(function (s) {
+      (s.equity || []).forEach(function (p) { set[p.d] = 1; });
+    });
+    return Object.keys(set).sort();
+  }
+  // 把 [{d,v}] 序列映射到统一 cats，缺失日向前取最近值（开头无值留 null）
+  function mapToCats(seriesEq, cats) {
+    var map = Object.create(null);
+    (seriesEq || []).forEach(function (p) { map[p.d] = p.v; });
     var out = [];
     var last = null;
-    S.equity.forEach(function (p) {
-      if (idx[p.d] !== undefined) last = r.equity[idx[p.d]].v;
-      out.push(last === null ? null : last);
+    cats.forEach(function (d) {
+      if (map[d] !== undefined) last = map[d];
+      out.push(last);
     });
     return out;
   }
@@ -235,18 +245,17 @@
 
   function renderCurve(eq, rep) {
     if (!eq.length) return;
-    var pts = eq;
-    var cats = pts.map(function (x) { return x.d; });
+    var cats = buildCats();
     var idx = {};
     cats.forEach(function (d, i) { idx[d] = i; });
-    var nav = pts.map(function (x) { return x.v; });
-    var bench = pts.map(function (x) { return benchAt(x.d); });
+    var nav = mapToCats(eq, cats);
+    var bench = cats.map(function (d) { return benchAt(d); });
 
     // 策略曲线：动态拼进 series
     var stratSeries = STRATS.slice(0, 4).map(function (s, i) {
       return {
         name: s.plan.name, type: 'line', xAxisIndex: 0, yAxisIndex: 0,
-        data: s.equity, symbol: 'none',
+        data: mapToCats(s.equity, cats), symbol: 'none',
         lineStyle: { width: 1.3, color: CURVE_COLORS[i % CURVE_COLORS.length], type: 'solid' }
       };
     });
@@ -279,7 +288,7 @@
 
     $('curveTag').textContent = '基准 ' + U.money(E.benchmark()) +
       ' · 超额 ' + U.pct(E.benchmark() ? E.metrics().total / E.benchmark() - 1 : 0) +
-      ' · 全部 ' + eq.length + ' 个交易日 · ' + rep.events.length + ' 个买卖点';
+      ' · 全部 ' + cats.length + ' 个交易日 · ' + rep.events.length + ' 个买卖点';
 
     rvCurve.setOption({
       animation: false,
@@ -946,8 +955,7 @@
 
       try {
         var r = SB.strategy.run(plan);
-        var eq = stratEquity(plan, r);
-        STRATS.push({ plan: plan, result: r, equity: eq });
+        STRATS.push({ plan: plan, result: r, equity: r.equity });
         renderStratList();
         renderCurve(E.equity(), replay());
         mask.remove();
